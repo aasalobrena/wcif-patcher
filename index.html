@@ -1,0 +1,122 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>WCIF Patcher</title>
+</head>
+<body>
+<h1>WCIF Patcher</h1>
+<label><input type="checkbox" id="showPast"> Show past</label>
+<p id="status">Loading…</p>
+<table id="list" border="1" cellpadding="4"></table>
+
+<script>
+// ===== Config =====
+const CLIENT_ID = 'v38P-sWW4wP1OYDoSMo_rwUiN3RPXv7ZH7O6BpqA-_s';
+const REDIRECT_URI = location.origin + location.pathname; // must match the redirect URI registered in your WCA OAuth app
+const WCA = 'https://www.worldcubeassociation.org';
+const SCOPES = 'public manage_competitions';
+// =========================
+
+const status = t => document.getElementById('status').textContent = t;
+let token, comps = [];
+
+const hash = new URLSearchParams(location.hash.slice(1));
+token = hash.get('access_token');
+if (!token) {
+  location.href = WCA + '/oauth/authorize?' + new URLSearchParams({
+    client_id: CLIENT_ID, redirect_uri: REDIRECT_URI, response_type: 'token', scope: SCOPES
+  });
+} else {
+  history.replaceState(null, '', location.pathname + location.search);
+  load();
+}
+
+async function api(path, opts = {}) {
+  const r = await fetch(WCA + '/api/v0' + path, {
+    ...opts, headers: { Authorization: 'Bearer ' + token, ...(opts.headers || {}) }
+  });
+  if (!r.ok) throw new Error(r.status + ' ' + await r.text());
+  return r;
+}
+
+async function load() {
+  try {
+    for (let page = 1; ; page++) {
+      const batch = await (await api('/competitions?managed_by_me=true&per_page=100&page=' + page)).json();
+      comps.push(...batch);
+      if (batch.length < 100) break;
+    }
+    comps.sort((a, b) => a.start_date.localeCompare(b.start_date));
+    render();
+  } catch (e) { status('Error: ' + e.message); }
+}
+
+function render() {
+  const today = new Date().toISOString().slice(0, 10);
+  const showPast = document.getElementById('showPast').checked;
+  const visible = comps.filter(c => showPast || c.end_date >= today);
+  const table = document.getElementById('list');
+  table.innerHTML = '';
+  for (const c of visible) {
+    const tr = table.insertRow();
+    tr.insertCell().textContent = c.start_date;
+    tr.insertCell().textContent = c.name + ' (' + c.id + ')';
+    const actions = tr.insertCell();
+    const get = document.createElement('button');
+    get.textContent = 'GET';
+    get.onclick = () => getWcif(c.id);
+    const patch = document.createElement('button');
+    patch.textContent = 'PATCH';
+    patch.onclick = () => patchWcif(c.id);
+    actions.append(get, ' ', patch);
+  }
+  status(visible.length + ' competitions');
+}
+document.getElementById('showPast').onchange = render;
+
+async function getWcif(id) {
+  try {
+    status('Downloading WCIF for ' + id + '…');
+    const text = JSON.stringify(await (await api('/competitions/' + id + '/wcif/version/2')).json(), null, 2);
+    const name = id + '.json';
+    if (window.showSaveFilePicker) {
+      const h = await showSaveFilePicker({ suggestedName: name, types: [{ accept: { 'application/json': ['.json'] } }] });
+      const w = await h.createWritable();
+      await w.write(text);
+      await w.close();
+    } else {
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(new Blob([text], { type: 'application/json' }));
+      a.download = name;
+      a.click();
+      URL.revokeObjectURL(a.href);
+    }
+    status('Saved WCIF for ' + id);
+  } catch (e) { status(e.name === 'AbortError' ? 'Cancelled' : 'Error: ' + e.message); }
+}
+
+function patchWcif(id) {
+  const input = document.createElement('input');
+  input.type = 'file';
+  input.accept = '.json,application/json';
+  input.onchange = async () => {
+    try {
+      const text = await input.files[0].text();
+      JSON.parse(text);
+      status('Checking WCIF schema…');
+      try {
+        await api('/competitions/wcif/check', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: text });
+      } catch (e) { return status('Schema check failed: ' + e.message); }
+      status('Sending PATCH to ' + id + '…');
+      const r = await api('/competitions/' + id + '/wcif', {
+        method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: text
+      });
+      status('PATCH ' + id + ': ' + (await r.json()).status);
+    } catch (e) { status('Error: ' + e.message); }
+  };
+  input.click();
+}
+</script>
+</body>
+</html>
